@@ -150,7 +150,7 @@ def _cmd_synthesize(args: argparse.Namespace) -> int:
         _write_output(generate_html_report(spec, snapshots=snapshots, oracle=oracle), args.report)
     if args.output and args.output != "-":
         print(
-            f"Synthesized '{spec.name}': {len(spec.structs)} structs, {len(spec.pointer_chains)} chains, "
+            f"Synthesized '{strip_control_chars(spec.name)}': {len(spec.structs)} structs, {len(spec.pointer_chains)} chains, "
             f"score={oracle.layout_score:.2f} (passed={oracle.passed})",
             file=sys.stderr,
         )

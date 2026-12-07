@@ -623,3 +623,11 @@ def test_mutation_fuzz_only_raises_structforge_errors() -> None:
             SdkSpec.from_json(mutate(spec_json.encode()).decode("utf-8", errors="replace"))
         except StructForgeError:
             pass
+
+
+def test_strip_control_chars_removes_bidi_and_c1() -> None:
+    from structforge.models import strip_control_chars
+
+    out = strip_control_chars("a\x1b[31m\x9bb\u202ec\u2066d")
+    assert "\x1b" not in out and "\x9b" not in out
+    assert "\u202e" not in out and "\u2066" not in out
