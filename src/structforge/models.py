@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import keyword
+import math
 import re
 from dataclasses import dataclass, field
 from enum import Enum
@@ -9,6 +11,28 @@ from typing import Any, Literal
 from structforge.errors import SpecValidationError
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+# Resource caps: an SdkSpec is untrusted input (hand-edited / shared JSON).
+# Without bounds a tiny spec can force multi-GB codegen output (e.g. one
+# ReClass node per pad byte). Caps are generous for real game structs.
+MAX_IDENT_LEN = 128
+MAX_TEXT_LEN = 4096
+MAX_STRUCTS = 2048
+MAX_FIELDS_PER_STRUCT = 4096
+MAX_TOTAL_FIELDS = 32768
+MAX_STRUCT_SIZE = 1024 * 1024  # 1 MiB
+MAX_CHAINS = 2048
+MAX_CHAIN_OFFSETS = 32
+MAX_CHAIN_OFFSET = 64 * 1024 * 1024
+MAX_ROOT_RVA = 1 << 48
+MAX_VTABLES = 16384
+MAX_METHODS_PER_VTABLE = 4096
+MAX_BASE_CLASSES = 64
+MAX_INSTANCE_VAS = 256
+MAX_SAMPLE_VALUES = 256
+MAX_EXPECTED_VALUES = 256
+MAX_SPEC_JSON_BYTES = 16 * 1024 * 1024
+
 _CPP_KEYWORDS = frozenset(
     {
         "alignas",
@@ -79,6 +103,64 @@ _CPP_KEYWORDS = frozenset(
     }
 )
 
+# C11 keywords not already in the C++ set (for the --lang c target).
+_C_KEYWORDS = frozenset(
+    {
+        "_Alignas",
+        "_Alignof",
+        "_Atomic",
+        "_Bool",
+        "_Complex",
+        "_Generic",
+        "_Imaginary",
+        "_Noreturn",
+        "_Static_assert",
+        "_Thread_local",
+        "restrict",
+    }
+)
+
+# Identifiers must be valid in every generated target (C++20, C11, Python),
+# so Python keywords are reserved too (a field named ``lambda`` previously
+# produced uncompilable Python).
+RESERVED_KEYWORDS = _CPP_KEYWORDS | _C_KEYWORDS | frozenset(keyword.kwlist)
+
+# Names emitted by the code generators themselves; user structs/chains must
+# not collide with them.
+_GENERATED_NAMES = frozenset(
+    {
+        "RawVectorView",
+        "RegionView",
+        "SpanSnapshotReader",
+        "MemoryReader",
+        "sf_raw_vector_view",
+        "sf_read_fn",
+    }
+)
+
+
+def strip_control_chars(text: str, replacement: str = " ") -> str:
+    """Remove C0/C1 control chars, DEL and lone surrogates from free text.
+
+    Demangled names come from untrusted binaries and spec free-text fields
+    from untrusted JSON; neither may smuggle terminal escape sequences into
+    CLI output, invalid tokens into XML, or surrogates into file writes.
+    Tab is preserved (harmless in terminals and valid in XML).
+    """
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if ch == "\t" or (
+            code >= 0x20
+            and code != 0x7F
+            and not 0x80 <= code <= 0x9F
+            and not 0xD800 <= code <= 0xDFFF
+        ):
+            out.append(ch)
+        else:
+            out.append(replacement)
+    return "".join(out)
+
 
 def sanitize_ident(raw: str, prefix: str = "sf_") -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_]", "_", raw.replace("::", "_")).strip("_")
@@ -86,8 +168,9 @@ def sanitize_ident(raw: str, prefix: str = "sf_") -> str:
         cleaned = f"{prefix}item"
     if cleaned[0].isdigit():
         cleaned = f"{prefix}{cleaned}"
-    if cleaned in _CPP_KEYWORDS:
-        cleaned = f"{cleaned}_"
+    cleaned = cleaned[:MAX_IDENT_LEN]
+    if cleaned in RESERVED_KEYWORDS or cleaned in _GENERATED_NAMES:
+        cleaned = f"{cleaned}_"[:MAX_IDENT_LEN]
     return cleaned
 
 
@@ -144,6 +227,100 @@ FIXED_FIELD_SIZES: dict[FieldKind, int] = {
 }
 
 
+# --- Strict JSON decoding helpers -------------------------------------------
+# Every malformed spec must surface as SpecValidationError (which the CLI
+# reports cleanly), never as a raw KeyError/TypeError/ValueError traceback.
+
+
+def _fail(path: str, msg: str) -> SpecValidationError:
+    return SpecValidationError(f"Invalid SdkSpec at {path}: {msg}")
+
+
+def _as_dict(value: Any, path: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise _fail(path, f"expected object, got {type(value).__name__}")
+    return value
+
+
+def _as_list(value: Any, path: str, max_len: int) -> list[Any]:
+    if not isinstance(value, list):
+        raise _fail(path, f"expected array, got {type(value).__name__}")
+    if len(value) > max_len:
+        raise _fail(path, f"array of {len(value)} exceeds limit {max_len}")
+    return value
+
+
+def _as_str(value: Any, path: str, max_len: int = MAX_TEXT_LEN) -> str:
+    if not isinstance(value, str):
+        raise _fail(path, f"expected string, got {type(value).__name__}")
+    if len(value) > max_len:
+        raise _fail(path, f"string of {len(value)} chars exceeds limit {max_len}")
+    return value
+
+
+def _as_int(value: Any, path: str, lo: int, hi: int) -> int:
+    # bool is an int subclass; True is not a valid offset/size.
+    if type(value) is not int:
+        raise _fail(path, f"expected integer, got {type(value).__name__}")
+    if not lo <= value <= hi:
+        raise _fail(path, f"integer {value} outside [{lo}, {hi}]")
+    return value
+
+
+def _as_float(value: Any, path: str) -> float:
+    if type(value) not in (int, float):
+        raise _fail(path, f"expected number, got {type(value).__name__}")
+    out = float(value)
+    if not math.isfinite(out):
+        raise _fail(path, "number must be finite")
+    return out
+
+
+def _as_kind(value: Any, path: str) -> FieldKind:
+    if not isinstance(value, str):
+        raise _fail(path, f"expected field kind string, got {type(value).__name__}")
+    try:
+        return FieldKind(value)
+    except ValueError:
+        raise _fail(path, f"unknown field kind {value!r}") from None
+
+
+def _as_scalars(value: Any, path: str, max_len: int) -> list[Any]:
+    items = _as_list(value, path, max_len)
+    for i, item in enumerate(items):
+        if item is None or type(item) in (bool, int):
+            continue
+        if type(item) is float:
+            if not math.isfinite(item):
+                raise _fail(f"{path}[{i}]", "number must be finite")
+            continue
+        if type(item) is str:
+            _as_str(item, f"{path}[{i}]")
+            continue
+        raise _fail(f"{path}[{i}]", f"expected scalar, got {type(item).__name__}")
+    return list(items)
+
+
+def _req(d: dict[str, Any], key: str, path: str) -> Any:
+    if key not in d:
+        raise _fail(path, f"missing required key {key!r}")
+    return d[key]
+
+
+def _opt_int(d: dict[str, Any], key: str, path: str, lo: int, hi: int) -> int | None:
+    value = d.get(key)
+    if value is None:
+        return None
+    return _as_int(value, f"{path}.{key}", lo, hi)
+
+
+def _opt_str(d: dict[str, Any], key: str, path: str) -> str | None:
+    value = d.get(key)
+    if value is None:
+        return None
+    return _as_str(value, f"{path}.{key}")
+
+
 @dataclass(frozen=True)
 class VTableInfo:
     mangled_name: str
@@ -164,14 +341,24 @@ class VTableInfo:
         }
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> VTableInfo:
+    def from_dict(cls, d: Any, path: str = "vtable") -> VTableInfo:
+        d = _as_dict(d, path)
+        methods = _as_list(d.get("method_rvas", []), f"{path}.method_rvas", MAX_METHODS_PER_VTABLE)
+        bases = _as_list(d.get("base_classes", []), f"{path}.base_classes", MAX_BASE_CLASSES)
         return cls(
-            mangled_name=str(d["mangled_name"]),
-            demangled_name=str(d["demangled_name"]),
-            vtable_rva=int(d["vtable_rva"]),
-            method_rvas=tuple(int(x) for x in d.get("method_rvas", [])),
-            base_classes=tuple(str(x) for x in d.get("base_classes", [])),
-            subobject_offset=int(d.get("subobject_offset", 0)),
+            mangled_name=_as_str(_req(d, "mangled_name", path), f"{path}.mangled_name"),
+            demangled_name=_as_str(_req(d, "demangled_name", path), f"{path}.demangled_name"),
+            vtable_rva=_as_int(_req(d, "vtable_rva", path), f"{path}.vtable_rva", 0, MAX_ROOT_RVA),
+            method_rvas=tuple(
+                _as_int(x, f"{path}.method_rvas[{i}]", 0, MAX_ROOT_RVA)
+                for i, x in enumerate(methods)
+            ),
+            base_classes=tuple(
+                _as_str(x, f"{path}.base_classes[{i}]") for i, x in enumerate(bases)
+            ),
+            subobject_offset=_as_int(
+                d.get("subobject_offset", 0), f"{path}.subobject_offset", 0, MAX_STRUCT_SIZE
+            ),
         )
 
 
@@ -205,17 +392,20 @@ class StructField:
         }
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> StructField:
+    def from_dict(cls, d: Any, path: str = "field") -> StructField:
+        d = _as_dict(d, path)
         return cls(
-            name=str(d["name"]),
-            offset=int(d["offset"]),
-            size=int(d["size"]),
-            kind=FieldKind(d["kind"]),
-            target_type=str(d["target_type"]) if d.get("target_type") is not None else None,
-            vtable_rva=int(d["vtable_rva"]) if d.get("vtable_rva") is not None else None,
-            elem_stride=int(d["elem_stride"]) if d.get("elem_stride") is not None else None,
-            sample_values=list(d.get("sample_values", [])),
-            confidence=float(d.get("confidence", 1.0)),
+            name=_as_str(_req(d, "name", path), f"{path}.name", MAX_IDENT_LEN),
+            offset=_as_int(_req(d, "offset", path), f"{path}.offset", 0, MAX_STRUCT_SIZE),
+            size=_as_int(_req(d, "size", path), f"{path}.size", 1, MAX_STRUCT_SIZE),
+            kind=_as_kind(_req(d, "kind", path), f"{path}.kind"),
+            target_type=_opt_str(d, "target_type", path),
+            vtable_rva=_opt_int(d, "vtable_rva", path, 0, MAX_ROOT_RVA),
+            elem_stride=_opt_int(d, "elem_stride", path, 0, MAX_STRUCT_SIZE),
+            sample_values=_as_scalars(
+                d.get("sample_values", []), f"{path}.sample_values", MAX_SAMPLE_VALUES
+            ),
+            confidence=_as_float(d.get("confidence", 1.0), f"{path}.confidence"),
         )
 
 
@@ -243,18 +433,22 @@ class StructDef:
         }
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> StructDef:
+    def from_dict(cls, d: Any, path: str = "struct") -> StructDef:
+        d = _as_dict(d, path)
+        bases = _as_list(d.get("base_classes", []), f"{path}.base_classes", MAX_BASE_CLASSES)
+        vas = _as_list(d.get("instance_vas", []), f"{path}.instance_vas", MAX_INSTANCE_VAS)
+        fields = _as_list(d.get("fields", []), f"{path}.fields", MAX_FIELDS_PER_STRUCT)
         return cls(
-            name=str(d["name"]),
-            size=int(d["size"]),
-            alignment=int(d["alignment"]),
-            demangled_rtti=str(d["demangled_rtti"])
-            if d.get("demangled_rtti") is not None
-            else None,
-            vtable_rva=int(d["vtable_rva"]) if d.get("vtable_rva") is not None else None,
-            base_classes=[str(x) for x in d.get("base_classes", [])],
-            instance_vas=[int(x) for x in d.get("instance_vas", [])],
-            fields=[StructField.from_dict(x) for x in d.get("fields", [])],
+            name=_as_str(_req(d, "name", path), f"{path}.name", MAX_IDENT_LEN),
+            size=_as_int(_req(d, "size", path), f"{path}.size", 1, MAX_STRUCT_SIZE),
+            alignment=_as_int(_req(d, "alignment", path), f"{path}.alignment", 1, 8),
+            demangled_rtti=_opt_str(d, "demangled_rtti", path),
+            vtable_rva=_opt_int(d, "vtable_rva", path, 0, MAX_ROOT_RVA),
+            base_classes=[_as_str(x, f"{path}.base_classes[{i}]") for i, x in enumerate(bases)],
+            instance_vas=[
+                _as_int(x, f"{path}.instance_vas[{i}]", 0, (1 << 64) - 1) for i, x in enumerate(vas)
+            ],
+            fields=[StructField.from_dict(x, f"{path}.fields[{i}]") for i, x in enumerate(fields)],
         )
 
 
@@ -278,14 +472,21 @@ class PointerChain:
         }
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> PointerChain:
+    def from_dict(cls, d: Any, path: str = "pointer_chain") -> PointerChain:
+        d = _as_dict(d, path)
+        offsets = _as_list(d.get("offsets", []), f"{path}.offsets", MAX_CHAIN_OFFSETS)
         return cls(
-            name=str(d["name"]),
-            root_rva=int(d["root_rva"]),
-            offsets=[int(x) for x in d.get("offsets", [])],
-            field_kind=FieldKind(d["field_kind"]),
-            expected_values=list(d.get("expected_values", [])),
-            target_struct=str(d["target_struct"]) if d.get("target_struct") is not None else None,
+            name=_as_str(_req(d, "name", path), f"{path}.name", MAX_IDENT_LEN),
+            root_rva=_as_int(_req(d, "root_rva", path), f"{path}.root_rva", 0, MAX_ROOT_RVA),
+            offsets=[
+                _as_int(x, f"{path}.offsets[{i}]", 0, MAX_CHAIN_OFFSET)
+                for i, x in enumerate(offsets)
+            ],
+            field_kind=_as_kind(_req(d, "field_kind", path), f"{path}.field_kind"),
+            expected_values=_as_scalars(
+                d.get("expected_values", []), f"{path}.expected_values", MAX_EXPECTED_VALUES
+            ),
+            target_struct=_opt_str(d, "target_struct", path),
         )
 
 
@@ -313,18 +514,25 @@ class SdkSpec:
         }
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> SdkSpec:
-        if not isinstance(d, dict):
-            raise SpecValidationError("SdkSpec root must be a JSON object")
+    def from_dict(cls, d: Any) -> SdkSpec:
+        d = _as_dict(d, "$")
+        binary_format = d.get("binary_format", "pe64")
+        if binary_format not in ("pe64", "elf64", "raw64"):
+            raise _fail("$.binary_format", f"unsupported binary_format {binary_format!r}")
+        vtables = _as_list(d.get("vtables", []), "$.vtables", MAX_VTABLES)
+        structs = _as_list(d.get("structs", []), "$.structs", MAX_STRUCTS)
+        chains = _as_list(d.get("pointer_chains", []), "$.pointer_chains", MAX_CHAINS)
         spec = cls(
-            name=str(d.get("name", "")),
-            binary_format=d.get("binary_format", "pe64"),
-            module_name=str(d.get("module_name", "module.dll")),
-            layout_score=float(d.get("layout_score", 0.0)),
-            description=str(d.get("description", "")),
-            vtables=[VTableInfo.from_dict(x) for x in d.get("vtables", [])],
-            structs=[StructDef.from_dict(x) for x in d.get("structs", [])],
-            pointer_chains=[PointerChain.from_dict(x) for x in d.get("pointer_chains", [])],
+            name=_as_str(d.get("name", ""), "$.name", MAX_IDENT_LEN),
+            binary_format=binary_format,
+            module_name=_as_str(d.get("module_name", "module.dll"), "$.module_name"),
+            layout_score=_as_float(d.get("layout_score", 0.0), "$.layout_score"),
+            description=_as_str(d.get("description", ""), "$.description"),
+            vtables=[VTableInfo.from_dict(x, f"$.vtables[{i}]") for i, x in enumerate(vtables)],
+            structs=[StructDef.from_dict(x, f"$.structs[{i}]") for i, x in enumerate(structs)],
+            pointer_chains=[
+                PointerChain.from_dict(x, f"$.pointer_chains[{i}]") for i, x in enumerate(chains)
+            ],
         )
         validate_spec(spec)
         return spec
@@ -335,57 +543,179 @@ class SdkSpec:
 
     @classmethod
     def from_json(cls, text: str) -> SdkSpec:
+        if len(text) > MAX_SPEC_JSON_BYTES:
+            raise SpecValidationError(
+                f"SdkSpec JSON of {len(text)} chars exceeds limit {MAX_SPEC_JSON_BYTES}"
+            )
+
+        def _reject_constant(name: str) -> Any:
+            raise SpecValidationError(f"Invalid JSON constant {name} in SdkSpec")
+
         try:
-            raw = json.loads(text)
-        except json.JSONDecodeError as exc:
+            raw = json.loads(text, parse_constant=_reject_constant)
+        except SpecValidationError:
+            raise
+        except (json.JSONDecodeError, RecursionError) as exc:
             raise SpecValidationError(f"Invalid JSON in SdkSpec: {exc}") from exc
         return cls.from_dict(raw)
 
 
+def _check_ident(name: Any, what: str) -> None:
+    if (
+        not isinstance(name, str)
+        or len(name) > MAX_IDENT_LEN
+        or not _IDENT_RE.match(name)
+        or name in RESERVED_KEYWORDS
+        or name in _GENERATED_NAMES
+    ):
+        raise SpecValidationError(f"Invalid {what} identifier {name!r}")
+
+
+def _check_text(value: Any, what: str) -> None:
+    if value is not None and (not isinstance(value, str) or len(value) > MAX_TEXT_LEN):
+        raise SpecValidationError(f"Invalid {what}: expected string up to {MAX_TEXT_LEN} chars")
+
+
 def validate_spec(spec: SdkSpec) -> None:
-    if not _IDENT_RE.match(spec.name) or spec.name in _CPP_KEYWORDS:
-        raise SpecValidationError(f"Invalid spec identifier '{spec.name}'")
+    """Validate a spec for code generation / serialization.
+
+    Stricter than the oracle's Gate 1 reporting path: layout must be
+    contiguous, naturally aligned and exactly span the declared size, so
+    generated headers can never silently disagree with the spec.
+    """
+    _check_ident(spec.name, "spec")
     if spec.binary_format not in ("pe64", "elf64", "raw64"):
-        raise SpecValidationError(f"Unsupported binary_format '{spec.binary_format}'")
+        raise SpecValidationError(f"Unsupported binary_format {spec.binary_format!r}")
+    _check_text(spec.module_name, "module_name")
+    _check_text(spec.description, "description")
+    if not isinstance(spec.layout_score, (int, float)) or not math.isfinite(spec.layout_score):
+        raise SpecValidationError("layout_score must be a finite number")
     if not spec.structs:
         raise SpecValidationError("SdkSpec must contain at least one struct")
+    if len(spec.structs) > MAX_STRUCTS:
+        raise SpecValidationError(f"Too many structs ({len(spec.structs)} > {MAX_STRUCTS})")
+    if len(spec.vtables) > MAX_VTABLES:
+        raise SpecValidationError(f"Too many vtables ({len(spec.vtables)} > {MAX_VTABLES})")
+    if len(spec.pointer_chains) > MAX_CHAINS:
+        raise SpecValidationError(
+            f"Too many pointer chains ({len(spec.pointer_chains)} > {MAX_CHAINS})"
+        )
+    for vt in spec.vtables:
+        _check_text(vt.mangled_name, "vtable mangled_name")
+        _check_text(vt.demangled_name, "vtable demangled_name")
+        if not 0 <= vt.vtable_rva <= MAX_ROOT_RVA or len(vt.method_rvas) > MAX_METHODS_PER_VTABLE:
+            raise SpecValidationError(f"Invalid vtable {vt.demangled_name!r} rva/method count")
+        if len(vt.base_classes) > MAX_BASE_CLASSES:
+            raise SpecValidationError(f"Too many base classes on vtable {vt.demangled_name!r}")
 
     seen_structs: set[str] = set()
+    total_fields = 0
     for st in spec.structs:
-        if not _IDENT_RE.match(st.name) or st.name in _CPP_KEYWORDS:
-            raise SpecValidationError(f"Invalid struct identifier '{st.name}'")
+        _check_ident(st.name, "struct")
         if st.name in seen_structs:
             raise SpecValidationError(f"Duplicate struct name '{st.name}'")
         seen_structs.add(st.name)
-        if st.size <= 0 or st.alignment not in (1, 2, 4, 8):
+        if (
+            type(st.size) is not int
+            or not 1 <= st.size <= MAX_STRUCT_SIZE
+            or st.alignment not in (1, 2, 4, 8)
+        ):
             raise SpecValidationError(f"Invalid size/alignment in struct '{st.name}'")
         if not st.fields:
             raise SpecValidationError(f"Struct '{st.name}' must have at least one field")
+        if len(st.fields) > MAX_FIELDS_PER_STRUCT:
+            raise SpecValidationError(f"Too many fields in struct '{st.name}'")
+        total_fields += len(st.fields)
+        if total_fields > MAX_TOTAL_FIELDS:
+            raise SpecValidationError(f"Too many fields in spec (> {MAX_TOTAL_FIELDS})")
+        _check_text(st.demangled_rtti, f"struct '{st.name}' demangled_rtti")
+        if len(st.base_classes) > MAX_BASE_CLASSES or len(st.instance_vas) > MAX_INSTANCE_VAS:
+            raise SpecValidationError(f"Too many base classes / instance VAs in '{st.name}'")
+        for base in st.base_classes:
+            _check_text(base, f"struct '{st.name}' base class")
 
         seen_fields: set[str] = set()
+        cursor = 0
         for fld in st.fields:
-            if not _IDENT_RE.match(fld.name) or fld.name in _CPP_KEYWORDS:
-                raise SpecValidationError(f"Invalid field identifier '{fld.name}' in '{st.name}'")
+            _check_ident(fld.name, "field")
             if fld.name in seen_fields:
                 raise SpecValidationError(f"Duplicate field '{fld.name}' in '{st.name}'")
             seen_fields.add(fld.name)
-            if fld.size <= 0 or fld.offset < 0:
+            if not isinstance(fld.kind, FieldKind):
+                raise SpecValidationError(f"Invalid kind on '{st.name}.{fld.name}'")
+            if type(fld.size) is not int or type(fld.offset) is not int:
                 raise SpecValidationError(f"Invalid offset/size on '{st.name}.{fld.name}'")
+            if fld.size <= 0 or fld.offset < 0 or fld.offset + fld.size > st.size:
+                raise SpecValidationError(
+                    f"Field '{st.name}.{fld.name}' span [{fld.offset}, {fld.offset + fld.size}) "
+                    f"outside struct size {st.size}"
+                )
+            if fld.offset != cursor:
+                raise SpecValidationError(
+                    f"Gap or overlap in '{st.name}.{fld.name}': expected offset {cursor}, "
+                    f"got {fld.offset} (insert an explicit pad field)"
+                )
+            if fld.offset % fld.alignment != 0:
+                raise SpecValidationError(
+                    f"Misaligned field '{st.name}.{fld.name}' at {fld.offset} "
+                    f"(alignment {fld.alignment})"
+                )
+            cursor += fld.size
             if fld.kind in FIXED_FIELD_SIZES and fld.size != FIXED_FIELD_SIZES[fld.kind]:
                 raise SpecValidationError(
                     f"Field '{st.name}.{fld.name}' kind '{fld.kind.value}' requires size {FIXED_FIELD_SIZES[fld.kind]}"
                 )
+            _check_text(fld.target_type, f"field '{st.name}.{fld.name}' target_type")
+            if fld.vtable_rva is not None and not 0 <= fld.vtable_rva <= MAX_ROOT_RVA:
+                raise SpecValidationError(f"Invalid vtable_rva on '{st.name}.{fld.name}'")
+            if len(fld.sample_values) > MAX_SAMPLE_VALUES:
+                raise SpecValidationError(f"Too many sample values on '{st.name}.{fld.name}'")
+            if not isinstance(fld.confidence, (int, float)) or not math.isfinite(fld.confidence):
+                raise SpecValidationError(f"Invalid confidence on '{st.name}.{fld.name}'")
+        if cursor != st.size:
+            raise SpecValidationError(
+                f"Struct '{st.name}' fields span {cursor} bytes, declared size {st.size}"
+            )
+        expected_align = max(f.alignment for f in st.fields)
+        if st.alignment != expected_align:
+            raise SpecValidationError(
+                f"Struct '{st.name}' alignment {st.alignment} != max field alignment {expected_align}"
+            )
+        if st.size % st.alignment != 0:
+            raise SpecValidationError(
+                f"Struct '{st.name}' size {st.size} is not a multiple of alignment {st.alignment}"
+            )
 
     seen_chains: set[str] = set()
+    generated: set[str] = set(seen_structs)
     for ch in spec.pointer_chains:
-        if not _IDENT_RE.match(ch.name) or ch.name in _CPP_KEYWORDS:
-            raise SpecValidationError(f"Invalid chain identifier '{ch.name}'")
+        _check_ident(ch.name, "chain")
         if ch.name in seen_chains:
             raise SpecValidationError(f"Duplicate chain name '{ch.name}'")
         seen_chains.add(ch.name)
-        if ch.root_rva < 0 or not ch.offsets:
+        for gen_name in (
+            f"CHAIN_{ch.name}_OFFSETS",
+            f"CHAIN_{ch.name}_ROOT_RVA",
+            f"read_chain_{ch.name}",
+            f"resolve_chain_{ch.name}",
+        ):
+            if gen_name in generated:
+                raise SpecValidationError(
+                    f"Chain '{ch.name}' generated name '{gen_name}' collides with a struct/chain"
+                )
+            generated.add(gen_name)
+        if (
+            type(ch.root_rva) is not int
+            or not 0 <= ch.root_rva <= MAX_ROOT_RVA
+            or not ch.offsets
+            or len(ch.offsets) > MAX_CHAIN_OFFSETS
+            or any(type(o) is not int or not 0 <= o <= MAX_CHAIN_OFFSET for o in ch.offsets)
+        ):
             raise SpecValidationError(f"Invalid root_rva/offsets in chain '{ch.name}'")
         if ch.field_kind not in FIXED_FIELD_SIZES:
             raise SpecValidationError(
-                f"PointerChain '{ch.name}' requires fixed-size scalar kind, got '{ch.field_kind.value}'"
+                f"PointerChain '{ch.name}' requires fixed-size scalar kind, got '{ch.field_kind}'"
             )
+        if len(ch.expected_values) > MAX_EXPECTED_VALUES:
+            raise SpecValidationError(f"Too many expected values in chain '{ch.name}'")
+        _check_text(ch.target_struct, f"chain '{ch.name}' target_struct")

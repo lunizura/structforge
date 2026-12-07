@@ -4,13 +4,13 @@ import html
 from collections.abc import Sequence
 
 from structforge.codegen_cpp import generate_cpp_header
-from structforge.models import FieldKind, SdkSpec, StructDef, validate_spec
+from structforge.models import FieldKind, SdkSpec, StructDef, strip_control_chars, validate_spec
 from structforge.oracle import OracleResult, verify_sdk
 from structforge.snapshot import HeapSnapshot
 
 
 def _e(text: object) -> str:
-    return html.escape(str(text), quote=True)
+    return html.escape(strip_control_chars(str(text)), quote=True)
 
 
 def _kind_color(kind: FieldKind) -> str:

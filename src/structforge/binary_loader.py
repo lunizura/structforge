@@ -7,7 +7,17 @@ from typing import Literal
 
 from structforge.errors import BinaryFormatError
 
-_MAX_SECTION_SIZE = 16 * 1024 * 1024
+_MAX_SECTION_SIZE = 64 * 1024 * 1024
+# Amplification guards: section headers are tiny, so a crafted file must not
+# be able to force unbounded zero-padding (PE vsize >> raw size) or unbounded
+# overlapping-section copies (ELF). PE loaders accept at most 96 sections.
+_MAX_PE_SECTIONS = 96
+_MAX_ELF_SECTIONS = 8192
+_MAX_ELF_PROGRAM_HEADERS = 1024
+_MAX_TOTAL_SECTION_BYTES = 256 * 1024 * 1024
+_MAX_SYMBOLS = 1_000_000
+_MAX_SYMBOL_NAME_LEN = 4096
+_MAX_BINARY_FILE_BYTES = 512 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -66,6 +76,10 @@ class LoadedBinary:
         if nul < 0:
             return None
         raw = chunk[:nul]
+        # RTTI type names are printable ASCII; rejecting control bytes here
+        # keeps terminal escape sequences out of demangled names at the source.
+        if any(b < 0x20 or b == 0x7F for b in raw):
+            return None
         try:
             return raw.decode("ascii")
         except UnicodeDecodeError:
@@ -85,7 +99,13 @@ def load_binary(data: bytes) -> LoadedBinary:
 
 
 def load_binary_file(path: str | Path) -> LoadedBinary:
-    return load_binary(Path(path).read_bytes())
+    path = Path(path)
+    size = path.stat().st_size
+    if size > _MAX_BINARY_FILE_BYTES:
+        raise BinaryFormatError(
+            f"Binary file of {size} bytes exceeds limit {_MAX_BINARY_FILE_BYTES}"
+        )
+    return load_binary(path.read_bytes())
 
 
 def _parse_pe64(data: bytes) -> LoadedBinary:
@@ -97,6 +117,8 @@ def _parse_pe64(data: bytes) -> LoadedBinary:
 
     coff_off = e_lfanew + 4
     machine, num_sections, _, _, _, opt_size, _ = struct.unpack_from("<HHIIIHH", data, coff_off)
+    if num_sections > _MAX_PE_SECTIONS:
+        raise BinaryFormatError(f"PE section count {num_sections} exceeds limit {_MAX_PE_SECTIONS}")
     if machine != 0x8664:
         raise BinaryFormatError(f"Unsupported PE machine 0x{machine:04x} (expected x86-64 0x8664)")
     opt_off = coff_off + 20
@@ -115,15 +137,23 @@ def _parse_pe64(data: bytes) -> LoadedBinary:
         raise BinaryFormatError("Truncated PE32+ section table")
 
     sections: list[SectionSlice] = []
+    total_section_bytes = 0
     for idx in range(num_sections):
         raw_name, vsize, va_rva, rsize, roff, _, _, _, _, chars = struct.unpack_from(
             "<8sIIIIIIHHI", data, sec_table_off + idx * 40
         )
         name = raw_name.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+        name = "".join(ch if 0x20 <= ord(ch) != 0x7F else "?" for ch in name)
         logical_len = vsize if vsize > 0 else rsize
         logical_len = min(logical_len, _MAX_SECTION_SIZE)
         if logical_len == 0:
             continue
+        total_section_bytes += logical_len
+        if total_section_bytes > _MAX_TOTAL_SECTION_BYTES:
+            raise BinaryFormatError(
+                f"PE sections expand to over {_MAX_TOTAL_SECTION_BYTES} bytes "
+                "(possible zero-padding amplification)"
+            )
         if roff < len(data) and rsize > 0:
             avail = min(rsize, len(data) - roff, logical_len)
             sec_bytes = data[roff : roff + avail]
@@ -167,6 +197,12 @@ def _parse_elf64(data: bytes) -> LoadedBinary:
     if e_machine != 62:
         raise BinaryFormatError(f"Unsupported ELF machine {e_machine} (expected EM_X86_64=62)")
 
+    if e_phnum > _MAX_ELF_PROGRAM_HEADERS or e_shnum > _MAX_ELF_SECTIONS:
+        raise BinaryFormatError(
+            f"ELF header counts (phnum={e_phnum}, shnum={e_shnum}) exceed limits "
+            f"({_MAX_ELF_PROGRAM_HEADERS}, {_MAX_ELF_SECTIONS})"
+        )
+
     load_vaddrs: list[int] = []
     if e_phoff > 0 and e_phnum > 0:
         if e_phentsize < 56 or e_phoff + e_phnum * e_phentsize > len(data):
@@ -200,13 +236,19 @@ def _parse_elf64(data: bytes) -> LoadedBinary:
     def _read_str(tbl: bytes, offset: int) -> str:
         if offset < 0 or offset >= len(tbl):
             return ""
-        end = tbl.find(b"\x00", offset)
+        end = tbl.find(b"\x00", offset, offset + _MAX_SYMBOL_NAME_LEN + 1)
         if end < 0:
-            end = len(tbl)
-        return tbl[offset:end].decode("utf-8", errors="replace")
+            # Unterminated or over-long name: refuse rather than copying an
+            # unbounded string per symbol.
+            return ""
+        raw = tbl[offset:end]
+        return "".join(
+            ch if 0x20 <= ord(ch) != 0x7F else "?" for ch in raw.decode("utf-8", errors="replace")
+        )
 
     sections: list[SectionSlice] = []
     symbols: list[SymbolEntry] = []
+    total_section_bytes = 0
 
     for (
         sh_name,
@@ -223,6 +265,12 @@ def _parse_elf64(data: bytes) -> LoadedBinary:
         sec_name = _read_str(shstr_data, sh_name)
         if (sh_flags & 0x2) and sh_type != 8:
             clamped_size = min(sh_size, _MAX_SECTION_SIZE)
+            total_section_bytes += clamped_size
+            if total_section_bytes > _MAX_TOTAL_SECTION_BYTES:
+                raise BinaryFormatError(
+                    f"ELF sections expand to over {_MAX_TOTAL_SECTION_BYTES} bytes "
+                    "(possible overlapping-section amplification)"
+                )
             if sh_offset + clamped_size > len(data):
                 raise BinaryFormatError(f"Truncated ELF64 section '{sec_name}'")
             sec_data = data[sh_offset : sh_offset + clamped_size]
@@ -248,6 +296,8 @@ def _parse_elf64(data: bytes) -> LoadedBinary:
                     "<IBBHQQ", data, pos
                 )
                 pos += step
+                if len(symbols) >= _MAX_SYMBOLS:
+                    raise BinaryFormatError(f"ELF symbol count exceeds limit {_MAX_SYMBOLS}")
                 sym_name = _read_str(strtab, st_name)
                 if sym_name and st_value > 0:
                     rva = st_value - image_base if st_value >= image_base else st_value

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from structforge.binary_loader import LoadedBinary
+from structforge.errors import InferenceError
 from structforge.models import FIELD_ALIGNMENT, FIXED_FIELD_SIZES, FieldKind, PointerChain, SdkSpec
 from structforge.rtti import harvest_rtti
 from structforge.snapshot import HeapSnapshot
@@ -26,6 +27,8 @@ class OracleResult:
 
 
 def _read_chain_value(snap: HeapSnapshot, ch: PointerChain) -> Any | None:
+    if not ch.offsets:
+        return None
     base_raw = snap.read_va(snap.image_base + ch.root_rva, 8)
     if base_raw is None:
         return None
@@ -77,13 +80,21 @@ def _read_chain_value(snap: HeapSnapshot, ch: PointerChain) -> Any | None:
 def _values_equal(kind: FieldKind, actual: Any, expected: Any) -> bool:
     if actual is None:
         return False
-    if kind in (FieldKind.F32, FieldKind.F64):
-        return math.isfinite(float(actual)) and abs(float(actual) - float(expected)) <= 1e-4
-    if kind == FieldKind.BOOL:
-        return bool(actual) == bool(expected)
-    if kind == FieldKind.CSTR_PTR:
-        return str(actual) == str(expected)
-    return int(actual) == int(expected)
+    try:
+        if kind in (FieldKind.F32, FieldKind.F64):
+            return (
+                type(expected) in (int, float)
+                and math.isfinite(float(actual))
+                and math.isfinite(float(expected))
+                and abs(float(actual) - float(expected)) <= 1e-4
+            )
+        if kind == FieldKind.BOOL:
+            return bool(actual) == bool(expected)
+        if kind == FieldKind.CSTR_PTR:
+            return isinstance(expected, str) and str(actual) == expected
+        return type(expected) is int and int(actual) == expected
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def _walk_leaf_va(snap: HeapSnapshot, ch: PointerChain) -> int | None:
@@ -148,19 +159,29 @@ def verify_sdk(
     trials: int = 100,
     seed: int = 0x5746049E,
 ) -> OracleResult:
+    if not 1 <= trials <= 10_000:
+        raise InferenceError(f"trials must be within [1, 10000], got {trials}")
     failures: list[str] = []
+
+    def _fail(msg: str) -> None:
+        # Bound the report: chains x snapshots failures could otherwise
+        # grow to hundreds of thousands of strings.
+        if len(failures) < 200:
+            failures.append(msg)
+        elif len(failures) == 200:
+            failures.append("... further failures omitted ...")
 
     # Gate 1: Strict x86-64 ABI Layout & Anti-Triviality
     gate1 = True
     if not spec.structs:
         gate1 = False
-        failures.append("Gate 1: SdkSpec contains no structs")
+        _fail("Gate 1: SdkSpec contains no structs")
 
     densities: list[float] = []
     for st in spec.structs:
         if st.size <= 0 or st.alignment not in (1, 2, 4, 8):
             gate1 = False
-            failures.append(
+            _fail(
                 f"Gate 1: Struct '{st.name}' has invalid size ({st.size}) or alignment ({st.alignment})"
             )
             continue
@@ -168,59 +189,55 @@ def verify_sdk(
         for fld in st.fields:
             if fld.offset != cur:
                 gate1 = False
-                failures.append(
+                _fail(
                     f"Gate 1: Gap or overlap in '{st.name}.{fld.name}': expected offset 0x{cur:x}, got 0x{fld.offset:x}"
                 )
                 cur = fld.offset
             if fld.offset % fld.alignment != 0:
                 gate1 = False
-                failures.append(
+                _fail(
                     f"Gate 1: Misaligned field '{st.name}.{fld.name}' at 0x{fld.offset:x} (align {fld.alignment})"
                 )
             cur += fld.size
         if cur != st.size:
             gate1 = False
-            failures.append(
-                f"Gate 1: Struct '{st.name}' field span 0x{cur:x} != declared size 0x{st.size:x}"
-            )
+            _fail(f"Gate 1: Struct '{st.name}' field span 0x{cur:x} != declared size 0x{st.size:x}")
         expected_align = max((f.alignment for f in st.fields), default=1)
         if st.alignment != expected_align:
             gate1 = False
-            failures.append(
+            _fail(
                 f"Gate 1: Struct '{st.name}' alignment {st.alignment} != max field alignment {expected_align}"
             )
         if st.size % st.alignment != 0:
             gate1 = False
-            failures.append(
+            _fail(
                 f"Gate 1: Struct '{st.name}' size 0x{st.size:x} is not a multiple of alignment {st.alignment}"
             )
         non_pad = sum(f.size for f in st.fields if f.kind != FieldKind.PAD)
         if non_pad <= 0 or (non_pad / st.size) < 0.15:
             gate1 = False
-            failures.append(
-                f"Gate 1: Struct '{st.name}' semantic density {non_pad}/{st.size} < 15%"
-            )
+            _fail(f"Gate 1: Struct '{st.name}' semantic density {non_pad}/{st.size} < 15%")
         densities.append(non_pad / st.size)
 
     # Gate 2: Multi-Snapshot Replay & RTTI VPtr Proof
     gate2 = True
     if not snapshots:
         gate2 = False
-        failures.append("Gate 2: No snapshots provided for replay")
+        _fail("Gate 2: No snapshots provided for replay")
     else:
         for ch in spec.pointer_chains:
             for s_idx, snap in enumerate(snapshots):
                 actual = _read_chain_value(snap, ch)
                 if actual is None:
                     gate2 = False
-                    failures.append(
+                    _fail(
                         f"Gate 2: PointerChain '{ch.name}' failed to dereference in snapshot {s_idx}"
                     )
                 elif s_idx < len(ch.expected_values) and not _values_equal(
                     ch.field_kind, actual, ch.expected_values[s_idx]
                 ):
                     gate2 = False
-                    failures.append(
+                    _fail(
                         f"Gate 2: PointerChain '{ch.name}' mismatch in snapshot {s_idx}: got {actual!r}, expected {ch.expected_values[s_idx]!r}"
                     )
 
@@ -229,7 +246,7 @@ def verify_sdk(
                 continue
             if len(st.instance_vas) != len(snapshots):
                 gate2 = False
-                failures.append(
+                _fail(
                     f"Gate 2: Struct '{st.name}' instance_vas count {len(st.instance_vas)} != snapshots {len(snapshots)}"
                 )
                 continue
@@ -240,21 +257,21 @@ def verify_sdk(
                         expected_vptr = snap.image_base + fld.vtable_rva
                         if raw is None or struct.unpack("<Q", raw)[0] != expected_vptr:
                             gate2 = False
-                            failures.append(
+                            _fail(
                                 f"Gate 2: VPtr mismatch on '{st.name}.{fld.name}' in snapshot {s_idx}"
                             )
                     elif fld.kind == FieldKind.STD_VECTOR:
                         raw = snap.read_va(inst_va + fld.offset, 24)
                         if raw is None:
                             gate2 = False
-                            failures.append(
+                            _fail(
                                 f"Gate 2: Unable to read std_vector '{st.name}.{fld.name}' in snapshot {s_idx}"
                             )
                         else:
                             b, e, c = struct.unpack("<QQQ", raw)
                             if not (b != 0 and b <= e <= c):
                                 gate2 = False
-                                failures.append(
+                                _fail(
                                     f"Gate 2: Invalid std_vector bounds on '{st.name}.{fld.name}' in snapshot {s_idx}"
                                 )
 
@@ -267,7 +284,7 @@ def verify_sdk(
 
     rng = random.Random(seed)
     aslr_pass = 0
-    safe_trials = max(1, trials)
+    safe_trials = trials
 
     for _ in range(safe_trials):
         img_delta = rng.randint(1, 64) * 0x10000
@@ -320,7 +337,8 @@ def verify_sdk(
     var_chains = [
         ch
         for ch in spec.pointer_chains
-        if len(ch.expected_values) >= len(snapshots)
+        if ch.offsets
+        and len(ch.expected_values) >= len(snapshots)
         and len({str(v) for v in ch.expected_values}) > 1
     ]
     drift_trials = max(1, safe_trials // 2)
@@ -388,9 +406,9 @@ def verify_sdk(
 
     gate3 = (aslr_pass_rate == 1.0) and (layout_score >= 80.0)
     if aslr_pass_rate < 1.0:
-        failures.append(f"Gate 3: ASLR relocation pass rate {aslr_pass_rate:.2%} < 100%")
+        _fail(f"Gate 3: ASLR relocation pass rate {aslr_pass_rate:.2%} < 100%")
     if layout_score < 80.0:
-        failures.append(f"Gate 3: Layout score {layout_score} < 80.0")
+        _fail(f"Gate 3: Layout score {layout_score} < 80.0")
 
     passed = gate1 and gate2 and gate3
     return OracleResult(

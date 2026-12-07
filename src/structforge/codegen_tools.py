@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import html
 
-from structforge.models import FieldKind, SdkSpec, StructField, validate_spec
+from structforge.models import FieldKind, SdkSpec, StructField, strip_control_chars, validate_spec
 
 
 def _esc(val: str) -> str:
-    return html.escape(val, quote=True)
+    # Strip XML-1.0-invalid control chars first: html.escape alone leaves
+    # e.g. ESC/BEL in place, producing XML no parser will accept.
+    return html.escape(strip_control_chars(val), quote=True)
 
 
 def _reclass_node_type(kind: FieldKind) -> str:
@@ -78,9 +80,22 @@ def _emit_reclass_nodes(fld: StructField) -> list[str]:
             f'      <Node Name="{name_esc}_cap" Type="PointerNode" Comment="std_vector cap" />',
         ]
     if fld.kind == FieldKind.PAD:
-        return [
-            f'      <Node Name="{_esc(fld.name)}_{i}" Type="Hex8Node" />' for i in range(fld.size)
-        ]
+        # Chunk into the widest hex nodes instead of one node per byte
+        # (a 1 MiB pad would otherwise emit ~100 MB of XML).
+        nodes: list[str] = []
+        remaining = fld.size
+        offset = 0
+        for width, node_type in (
+            (8, "Hex64Node"),
+            (4, "Hex32Node"),
+            (2, "Hex16Node"),
+            (1, "Hex8Node"),
+        ):
+            while remaining >= width:
+                nodes.append(f'      <Node Name="{_esc(fld.name)}_{offset}" Type="{node_type}" />')
+                remaining -= width
+                offset += width
+        return nodes
     node_type = _reclass_node_type(fld.kind)
     attrs = [f'Name="{_esc(fld.name)}"', f'Type="{node_type}"']
     if fld.kind == FieldKind.CHAR_ARRAY:
@@ -111,7 +126,9 @@ def generate_reclass_xml(spec: SdkSpec) -> str:
 
 def generate_cheat_engine_xml(spec: SdkSpec) -> str:
     validate_spec(spec)
-    mod_esc = _esc(spec.module_name)
+    # CE parses "module+RVA"; a '+' or control char in the module name
+    # would corrupt the address expression.
+    mod_esc = _esc(strip_control_chars(spec.module_name).replace("+", "_"))
     lines: list[str] = [
         '<?xml version="1.0" encoding="utf-8"?>',
         '<CheatTable CheatEngineTableVersion="45">',

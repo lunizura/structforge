@@ -12,6 +12,8 @@ from structforge.errors import InferenceError
 from structforge.models import (
     FIELD_ALIGNMENT,
     FIXED_FIELD_SIZES,
+    MAX_CHAINS,
+    MAX_STRUCT_SIZE,
     FieldKind,
     PointerChain,
     SdkSpec,
@@ -112,8 +114,8 @@ def infer_struct(
         raise InferenceError("infer_struct requires at least one HeapSnapshot")
     if len(obj_vas) != len(snapshots):
         raise InferenceError("obj_vas length must match snapshots length")
-    if obj_size <= 0:
-        raise InferenceError(f"obj_size must be positive, got {obj_size}")
+    if obj_size <= 0 or obj_size > MAX_STRUCT_SIZE:
+        raise InferenceError(f"obj_size must be within [1, {MAX_STRUCT_SIZE}], got {obj_size}")
 
     slices: list[bytes] = []
     for snap, va in zip(snapshots, obj_vas):
@@ -144,7 +146,7 @@ def infer_struct(
         unclaimed_start = None
 
     def _overlaps_override(start: int, span: int) -> bool:
-        return any(o in overrides for o in range(start, start + span))
+        return any(start <= o < start + span for o in overrides)
 
     off = 0
     while off < obj_size:
@@ -465,6 +467,14 @@ def _match_watch_at(
         return False
 
     for snap, va, expected in zip(snapshots, cur_vas, watch.values):
+        if watch.kind in (FieldKind.F32, FieldKind.F64):
+            if type(expected) not in (int, float):
+                return False
+        elif watch.kind == FieldKind.CSTR_PTR:
+            if not isinstance(expected, str):
+                return False
+        elif watch.kind != FieldKind.BOOL and type(expected) is not int:
+            return False
         raw = snap.read_va(va + leaf_off, fsize)
         if raw is None:
             return False
@@ -521,8 +531,14 @@ def _find_pointer_chains_with_nodes(
 ) -> tuple[list[PointerChain], dict[tuple[int, ...], tuple[int, ...]]]:
     if not watches:
         return [], {}
+    if len(watches) > MAX_CHAINS:
+        raise InferenceError(f"Too many watches ({len(watches)} > {MAX_CHAINS})")
     if len(snapshots) < 2:
         raise InferenceError("find_pointer_chains requires at least 2 snapshots")
+    if not 1 <= max_depth <= 16:
+        raise InferenceError(f"max_depth must be within [1, 16], got {max_depth}")
+    if not 8 <= max_span <= 1024 * 1024:
+        raise InferenceError(f"max_span must be within [8, 1048576], got {max_span}")
 
     base_root_va = root_va if root_va is not None else snapshots[0].root_va
     root_rva = base_root_va - snapshots[0].image_base
@@ -588,6 +604,11 @@ def _find_pointer_chains_with_nodes(
                     next_list.append(nxt)
                 if valid:
                     nxt_tuple = tuple(next_list)
+                    if len(visited) >= 200_000:
+                        raise InferenceError(
+                            "Pointer-chain BFS exceeded 200000 visited nodes; "
+                            "reduce --max-depth/--max-span"
+                        )
                     if nxt_tuple not in visited:
                         visited.add(nxt_tuple)
                         nxt_path = (*path_offsets, ptr_off)
@@ -665,6 +686,8 @@ def synthesize_sdk(
 ) -> tuple[SdkSpec, OracleResult]:
     if not watches and not struct_targets:
         raise InferenceError("synthesize_sdk requires at least one WatchSpec or struct_target")
+    if len(snapshots) > 256:
+        raise InferenceError(f"Too many snapshots ({len(snapshots)} > 256)")
     vtables = harvest_rtti(binary) if binary is not None else []
     vt_by_rva = {vt.vtable_rva: vt for vt in vtables}
 

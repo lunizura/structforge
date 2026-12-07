@@ -9,12 +9,13 @@ from typing import Any
 
 from structforge import __version__
 from structforge.binary_loader import load_binary_file
+from structforge.codegen_c import generate_c_header
 from structforge.codegen_cpp import generate_cpp_header
 from structforge.codegen_py import generate_python_sdk
 from structforge.codegen_tools import generate_cheat_engine_xml, generate_reclass_xml
-from structforge.errors import InferenceError, StructForgeError
+from structforge.errors import InferenceError, SpecValidationError, StructForgeError
 from structforge.infer import WatchSpec, synthesize_sdk
-from structforge.models import FieldKind, SdkSpec
+from structforge.models import MAX_SPEC_JSON_BYTES, FieldKind, SdkSpec, strip_control_chars
 from structforge.oracle import verify_sdk
 from structforge.report_html import generate_html_report
 from structforge.rtti import harvest_rtti
@@ -77,6 +78,20 @@ def _parse_struct_target(spec_str: str, num_snaps: int) -> tuple[str, list[int],
     return name, vas, size
 
 
+def _load_spec(path: str) -> SdkSpec:
+    spec_path = Path(path)
+    size = spec_path.stat().st_size
+    if size > MAX_SPEC_JSON_BYTES:
+        raise SpecValidationError(
+            f"SdkSpec file of {size} bytes exceeds limit {MAX_SPEC_JSON_BYTES}"
+        )
+    try:
+        text = spec_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise SpecValidationError(f"SdkSpec file is not valid UTF-8: {exc}") from exc
+    return SdkSpec.from_json(text)
+
+
 def _write_output(text: str, output_path: str | None) -> None:
     if output_path is None or output_path == "-":
         sys.stdout.write(text)
@@ -99,7 +114,8 @@ def _cmd_rtti(args: argparse.Namespace) -> int:
     for vt in vtables:
         bases = ", ".join(vt.base_classes) if vt.base_classes else "-"
         lines.append(
-            f"  0x{vt.vtable_rva:06X}  {vt.demangled_name:<28}  methods={len(vt.method_rvas)}  bases={bases}"
+            f"  0x{vt.vtable_rva:06X}  {strip_control_chars(vt.demangled_name):<28}  "
+            f"methods={len(vt.method_rvas)}  bases={strip_control_chars(bases)}"
         )
     _write_output("\n".join(lines) + "\n", args.output)
     return 0
@@ -110,7 +126,14 @@ def _cmd_synthesize(args: argparse.Namespace) -> int:
     binary = load_binary_file(args.binary) if args.binary else None
     watches = [_parse_watch_spec(w, len(snapshots)) for w in (args.watch or [])]
     targets = [_parse_struct_target(t, len(snapshots)) for t in (args.struct or [])]
-    root_va = int(args.root_va, 0) if args.root_va else None
+    root_va = None
+    if args.root_va:
+        try:
+            root_va = int(args.root_va, 0)
+        except ValueError as exc:
+            raise InferenceError(f"Invalid --root-va {args.root_va!r}") from exc
+        if not 0 <= root_va < (1 << 64):
+            raise InferenceError(f"--root-va {args.root_va!r} is not a 64-bit address")
     spec, oracle = synthesize_sdk(
         snapshots=snapshots,
         binary=binary,
@@ -133,13 +156,13 @@ def _cmd_synthesize(args: argparse.Namespace) -> int:
         )
     if not oracle.passed:
         for fail in oracle.failures:
-            print(f"oracle failure: {fail}", file=sys.stderr)
+            print(f"oracle failure: {strip_control_chars(fail)}", file=sys.stderr)
         return 1
     return 0
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
-    spec = SdkSpec.from_json(Path(args.spec).read_text(encoding="utf-8"))
+    spec = _load_spec(args.spec)
     snapshots = [load_snapshot(p) for p in args.snapshots]
     binary = load_binary_file(args.binary) if args.binary else None
     res = verify_sdk(spec, snapshots, binary=binary, trials=args.trials, seed=args.seed)
@@ -164,14 +187,16 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             f"Layout Score={res.layout_score:.2f}/100"
         )
         for fail in res.failures:
-            print(f"  - {fail}", file=sys.stderr)
+            print(f"  - {strip_control_chars(fail)}", file=sys.stderr)
     return 0 if res.passed else 1
 
 
 def _cmd_compile(args: argparse.Namespace) -> int:
-    spec = SdkSpec.from_json(Path(args.spec).read_text(encoding="utf-8"))
+    spec = _load_spec(args.spec)
     if args.lang == "cpp":
         out = generate_cpp_header(spec)
+    elif args.lang == "c":
+        out = generate_c_header(spec)
     elif args.lang == "python":
         out = generate_python_sdk(spec)
     elif args.lang == "reclass":
@@ -185,13 +210,23 @@ def _cmd_compile(args: argparse.Namespace) -> int:
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
-    spec = SdkSpec.from_json(Path(args.spec).read_text(encoding="utf-8"))
+    spec = _load_spec(args.spec)
     snapshots = [load_snapshot(p) for p in (args.snapshots or [])]
     binary = load_binary_file(args.binary) if args.binary else None
     oracle = verify_sdk(spec, snapshots, binary=binary) if snapshots else None
     html_out = generate_html_report(spec, snapshots=snapshots, oracle=oracle)
     _write_output(html_out, args.output)
     return 0
+
+
+def _bounded_int(lo: int, hi: int):
+    def _parse(raw: str) -> int:
+        value = int(raw, 0)
+        if not lo <= value <= hi:
+            raise argparse.ArgumentTypeError(f"value {value} outside [{lo}, {hi}]")
+        return value
+
+    return _parse
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -226,9 +261,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_synth.add_argument("--name", default="GeneratedSdk", help="SDK identifier")
     p_synth.add_argument("--module", default="module.dll", help="Module name for CE/comments")
     p_synth.add_argument("--root-va", help="Override snapshot root VA (hex or dec)")
-    p_synth.add_argument("--max-depth", type=int, default=4, help="Max BFS pointer depth")
     p_synth.add_argument(
-        "--max-span", type=lambda s: int(s, 0), default=0x200, help="Max scan span"
+        "--max-depth", type=_bounded_int(1, 16), default=4, help="Max BFS pointer depth"
+    )
+    p_synth.add_argument(
+        "--max-span", type=_bounded_int(8, 1024 * 1024), default=0x200, help="Max scan span"
     )
     p_synth.add_argument("-o", "--output", help="Output SdkSpec JSON path")
     p_synth.add_argument("--report", help="Optional HTML5 report output path")
@@ -240,19 +277,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--snapshots", nargs="+", required=True, help="Ordered .sfdump snapshot files"
     )
     p_verify.add_argument("--binary", help="Optional PE32+/ELF64 binary")
-    p_verify.add_argument("--trials", type=int, default=100, help="Number of ASLR fuzz trials")
+    p_verify.add_argument(
+        "--trials", type=_bounded_int(1, 10_000), default=100, help="Number of ASLR fuzz trials"
+    )
     p_verify.add_argument(
         "--seed", type=lambda s: int(s, 0), default=0x5746049E, help="Fuzzer seed"
     )
     p_verify.add_argument("--json", action="store_true", help="Emit JSON result")
     p_verify.set_defaults(func=_cmd_verify)
 
-    p_compile = sub.add_parser("compile", help="Compile SdkSpec JSON to C++20/Python/ReClass/CE")
+    p_compile = sub.add_parser(
+        "compile", help="Compile SdkSpec JSON to C++20/C11/Python/ReClass/CE"
+    )
     p_compile.add_argument("spec", help="Path to SdkSpec JSON")
     p_compile.add_argument(
         "--lang",
         required=True,
-        choices=("cpp", "python", "reclass", "ce"),
+        choices=("cpp", "c", "python", "reclass", "ce"),
         help="Target output language/format",
     )
     p_compile.add_argument("-o", "--output", help="Output file path (default: stdout)")
@@ -275,8 +316,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (StructForgeError, OSError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+    except BrokenPipeError:
+        return 1
+    except (StructForgeError, OSError, UnicodeError) as exc:
+        print(f"error: {strip_control_chars(str(exc))}", file=sys.stderr)
         return 1
 
 

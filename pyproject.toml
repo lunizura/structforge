@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "structforge"
-version = "0.1.0"
+version = "0.2.0"
 description = "PE32+/ELF64 RTTI & VTable harvester, differential heap-dump struct recoverer, and layout-verified C++20 SDK compiler"
 readme = "README.md"
 requires-python = ">=3.10"

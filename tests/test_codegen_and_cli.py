@@ -497,4 +497,4 @@ def test_cli_end_to_end_all_subcommands(tmp_path: Path, capsys: pytest.CaptureFi
         text=True,
     )
     assert proc.returncode == 0
-    assert "0.1.0" in proc.stdout
+    assert "0.2.0" in proc.stdout

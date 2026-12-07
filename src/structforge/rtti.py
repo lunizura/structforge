@@ -3,10 +3,16 @@ from __future__ import annotations
 import struct
 
 from structforge.binary_loader import LoadedBinary
-from structforge.models import VTableInfo
+from structforge.models import MAX_METHODS_PER_VTABLE, MAX_VTABLES, VTableInfo, strip_control_chars
+
+# Work caps so a crafted binary cannot force quadratic vtable walks or
+# unbounded result lists (sections are already size-capped by the loader).
+_MAX_COLS = 65536
+_MAX_METHOD_SLOTS_SCANNED = 4_000_000
 
 
 def demangle_msvc_rtti(mangled: str) -> str:
+    mangled = strip_control_chars(mangled)
     s = mangled
     if s.startswith((".?AV", ".?AU")):
         s = s[4:]
@@ -20,6 +26,7 @@ def demangle_msvc_rtti(mangled: str) -> str:
 
 
 def demangle_itanium_type(mangled: str) -> str:
+    mangled = strip_control_chars(mangled)
     s = mangled
     for prefix in ("_ZTV", "_ZTI", "_ZTS"):
         if s.startswith(prefix):
@@ -32,6 +39,9 @@ def demangle_itanium_type(mangled: str) -> str:
         num_start = pos
         while pos < len(buf) and buf[pos].isdigit():
             pos += 1
+        if pos - num_start > 10:
+            # Absurd length prefix; also avoids Python's int digit limit.
+            return None
         length = int(buf[num_start:pos])
         if length <= 0 or pos + length > len(buf):
             return None
@@ -108,6 +118,8 @@ def _harvest_msvc_rtti(binary: LoadedBinary) -> list[VTableInfo]:
                             ):
                                 base_classes.append(demangle_msvc_rtti(base_td_name))
 
+            if len(cols) >= _MAX_COLS:
+                break
             col_va = binary.image_base + col_rva
             cols[col_va] = (
                 col_rva,
@@ -122,6 +134,7 @@ def _harvest_msvc_rtti(binary: LoadedBinary) -> list[VTableInfo]:
 
     # Step 3: Match meta_va -> vftable in non-executable sections (8-byte aligned)
     results: list[VTableInfo] = []
+    slots_scanned = 0
     for sec in binary.sections:
         if sec.is_exec or len(sec.data) < 16:
             continue
@@ -135,7 +148,10 @@ def _harvest_msvc_rtti(binary: LoadedBinary) -> list[VTableInfo]:
             vtable_rva = sec.rva + off + 8
             method_rvas: list[int] = []
             slot = 0
-            while True:
+            while len(method_rvas) < MAX_METHODS_PER_VTABLE:
+                slots_scanned += 1
+                if slots_scanned > _MAX_METHOD_SLOTS_SCANNED:
+                    break
                 pos = off + 8 + slot * 8
                 if pos + 8 > len(sec.data):
                     break
@@ -148,7 +164,7 @@ def _harvest_msvc_rtti(binary: LoadedBinary) -> list[VTableInfo]:
                 method_rvas.append(fn_rva)
                 slot += 1
 
-            if method_rvas:
+            if method_rvas and len(results) < MAX_VTABLES:
                 results.append(
                     VTableInfo(
                         mangled_name=td_name,
@@ -192,7 +208,7 @@ def _harvest_itanium_rtti(binary: LoadedBinary) -> list[VTableInfo]:
 
         method_rvas: list[int] = []
         slot_off = 16
-        while slot_off + 8 <= sym.size:
+        while slot_off + 8 <= sym.size and len(method_rvas) < MAX_METHODS_PER_VTABLE:
             slot_bytes = binary.read_rva(sym.rva + slot_off, 8)
             if slot_bytes is None:
                 break
@@ -206,7 +222,7 @@ def _harvest_itanium_rtti(binary: LoadedBinary) -> list[VTableInfo]:
                 method_rvas.append(fn_rva)
             slot_off += 8
 
-        if method_rvas:
+        if method_rvas and len(results) < MAX_VTABLES:
             results.append(
                 VTableInfo(
                     mangled_name=sym.name,

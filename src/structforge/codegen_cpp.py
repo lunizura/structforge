@@ -6,6 +6,7 @@ from structforge.models import (
     SdkSpec,
     StructDef,
     StructField,
+    strip_control_chars,
     validate_spec,
 )
 
@@ -29,7 +30,9 @@ def _cpp_scalar_type(kind: FieldKind) -> str:
 
 
 def _safe_comment(text: str) -> str:
-    return text.replace("\r", " ").replace("\n", " ")
+    # Strip control chars (terminal escapes) and backslashes: a trailing
+    # backslash would splice the next generated line into the comment.
+    return strip_control_chars(text).replace("\\", "/")
 
 
 def _emit_field(fld: StructField) -> str:
