@@ -1,12 +1,21 @@
 # structforge
 
 [![CI](https://github.com/lunizura/structforge/actions/workflows/ci.yml/badge.svg)](https://github.com/lunizura/structforge/actions/workflows/ci.yml)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-HTML5%20Inspector-38bdf8)](https://lunizura.github.io/structforge/)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square)
 ![License MIT](https://img.shields.io/badge/License-MIT-22C55E?style=flat-square)
 ![Targets](https://img.shields.io/badge/Targets-C%2B%2B20%20%7C%20Python%20%7C%20ReClass%20%7C%20CE-A855F7?style=flat-square)
 ![Dependencies](https://img.shields.io/badge/Runtime%20Deps-100%25%20stdlib-14B8A6?style=flat-square)
 
 **`structforge`** is a zero-dependency Python (`>=3.10`) binary reverse-engineering toolkit and layout-verified C++20 SDK compiler. It harvests MSVC x64 (`COL_SIG_REV1`) and ELF64 Itanium (`_ZTV`/`_ZTI`) RTTI/VTable hierarchies, recovers struct fields and pointer chains across multiple `.sfdump` heap snapshots, proves ABI & ASLR resilience via a 3-Gate Oracle (`0–100`), and compiles `#pragma once` C++20 headers with compile-time `sizeof`/`offsetof` guarantees.
+
+**[Launch Live Interactive HTML5 Demo ->](https://lunizura.github.io/structforge/)**
+
+<p align="center">
+  <a href="https://lunizura.github.io/structforge/">
+    <img src="docs/preview.png" alt="structforge Interactive HTML5 Inspector" width="100%">
+  </a>
+</p>
 
 ---
 
@@ -56,6 +65,14 @@ Every synthesized or hand-authored `SdkSpec` is scored and gated by `verify_sdk(
    - Score formula: `50 * aslr_pass_rate + 25 * min(1, semantic_density / 0.50) + 25 * drift_reanchor_rate` (requires `aslr_pass_rate == 1.0` and `layout_score >= 80.0`).
 
 ---
+
+## Installation
+
+```bash
+pip install git+https://github.com/lunizura/structforge.git
+# Or install from a local clone:
+pip install -e ".[dev]"
+```
 
 ## CLI Quickstart
 
@@ -122,3 +139,17 @@ ruff format --check .
 ruff check .
 pytest -v
 ```
+
+---
+
+## Part of the Binary, Reverse Engineering & 3D Toolkit
+
+| Tool | Focus | Live Demo |
+| :--- | :--- | :---: |
+| [`glbdiff`](https://github.com/lunizura/glbdiff) | Semantic diff, CI budget gate & 3D HTML5 inspector for glTF/GLB assets | [Live Demo](https://lunizura.github.io/glbdiff/) |
+| [`patchradar`](https://github.com/lunizura/patchradar) | PE32+/ELF64 semantic binary patch differ, 1-day CVE triage & SARIF gate | [Live Demo](https://lunizura.github.io/patchradar/) |
+| [`wirespec`](https://github.com/lunizura/wirespec) | PCAP/PCAPNG protocol RE -> Wireshark Lua, Kaitai `.ksy` & C++20 dissectors | [Live Demo](https://lunizura.github.io/wirespec/) |
+| [`codecforge`](https://github.com/lunizura/codecforge) | Infer unknown binary formats -> round-trip-verified Python/C++20/Kaitai codecs | [Live Demo](https://lunizura.github.io/codecforge/) |
+| [`dllshim`](https://github.com/lunizura/dllshim) | NONAME/DATA-safe x64 Windows proxy DLLs & Win64 C++20 live JSONL API tracers | [Live Demo](https://lunizura.github.io/dllshim/) |
+| **`structforge`** | PE64/ELF64 RTTI & VTable harvester, heap-dump struct recovery & C++20 SDKs | [Live Demo](https://lunizura.github.io/structforge/) |
+| [`sigforge`](https://github.com/lunizura/sigforge) | Compiler-resilient x86-64 AOB signature synthesis & AVX2 C++20 scanners | [Live Demo](https://lunizura.github.io/sigforge/) |
