@@ -154,9 +154,21 @@ def strip_control_chars(text: str, replacement: str = " ") -> str:
             code >= 0x20
             and code != 0x7F
             and not 0x80 <= code <= 0x9F
-            and code not in (0x2028, 0x2029, 0x202A, 0x202B, 0x202C,
-                             0x202D, 0x202E, 0x2066, 0x2067, 0x2068,
-                             0x2069, 0xFEFF)
+            and code
+            not in (
+                0x2028,
+                0x2029,
+                0x202A,
+                0x202B,
+                0x202C,
+                0x202D,
+                0x202E,
+                0x2066,
+                0x2067,
+                0x2068,
+                0x2069,
+                0xFEFF,
+            )
             and not 0xD800 <= code <= 0xDFFF
         ):
             out.append(ch)
