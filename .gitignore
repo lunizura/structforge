@@ -16,3 +16,7 @@ build/
 !examples/samples/*.dll
 !examples/samples/*.elf
 !examples/samples/*.sfdump
+
+# Environment
+.env
+*.env
